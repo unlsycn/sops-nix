@@ -86,6 +86,8 @@ type manifest struct {
 	SSHKeyPaths             []string          `json:"sshKeyPaths"`
 	GnupgHome               string            `json:"gnupgHome"`
 	AgeKeyFile              string            `json:"ageKeyFile"`
+	AgeSSHKeyFile           string            `json:"ageSshKeyFile"`
+	AgeSSHKeyCmd            string            `json:"ageSshKeyCmd"`
 	AgeSSHKeyPaths          []string          `json:"ageSshKeyPaths"`
 	UseTmpfs                bool              `json:"useTmpfs"`
 	UserMode                bool              `json:"userMode"`
@@ -315,6 +317,10 @@ func recurseSecretKey(keys map[string]interface{}, wantedKey string) (string, er
 				}
 				return "", fmt.Errorf("the key '%s%s' cannot be found", keyUntilNow, currentKey)
 			}
+			if keyUntilNow != "" {
+				keyUntilNow += "/"
+			}
+			keyUntilNow += currentKey
 			break
 		}
 		thisKey := currentKey[:slashIndex]
@@ -328,14 +334,16 @@ func recurseSecretKey(keys map[string]interface{}, wantedKey string) (string, er
 		if !ok {
 			return "", fmt.Errorf("the key '%s' cannot be found", keyUntilNow)
 		}
-		var valWithWrongType map[interface{}]interface{}
-		valWithWrongType, ok = val.(map[interface{}]interface{})
-		if !ok {
+		switch dict := val.(type) {
+		case map[string]interface{}:
+			currentData = dict
+		case map[interface{}]interface{}:
+			currentData = make(map[string]interface{}, len(dict))
+			for key, value := range dict {
+				currentData[fmt.Sprintf("%v", key)] = value
+			}
+		default:
 			return "", fmt.Errorf("key '%s' does not refer to a dictionary", keyUntilNow)
-		}
-		currentData = make(map[string]interface{})
-		for key, value := range valWithWrongType {
-			currentData[key.(string)] = value
 		}
 	}
 
@@ -1436,7 +1444,7 @@ func installSecrets(args []string) error {
 	}
 
 	// Import age keys
-	if len(manifest.AgeSSHKeyPaths) != 0 || manifest.AgeKeyFile != "" {
+	if (len(manifest.AgeSSHKeyPaths) != 0 || manifest.AgeKeyFile != "") && manifest.AgeSSHKeyFile == "" && manifest.AgeSSHKeyCmd == "" {
 		keyfile := filepath.Join(manifest.SecretsMountPoint, "age-keys.txt")
 		err = os.Setenv("SOPS_AGE_KEY_FILE", keyfile)
 		if err != nil {
@@ -1474,6 +1482,20 @@ func installSecrets(args []string) error {
 			if err != nil {
 				return fmt.Errorf("cannot write key to age file: %w", err)
 			}
+		}
+	}
+
+	if manifest.AgeSSHKeyFile != "" {
+		err = os.Setenv("SOPS_AGE_SSH_PRIVATE_KEY_FILE", manifest.AgeSSHKeyFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	if manifest.AgeSSHKeyCmd != "" {
+		err = os.Setenv("SOPS_AGE_SSH_PRIVATE_KEY_CMD", manifest.AgeSSHKeyCmd)
+		if err != nil {
+			return err
 		}
 	}
 

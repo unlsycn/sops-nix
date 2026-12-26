@@ -2,29 +2,13 @@
   lib,
   options,
   config,
-  pkgs,
   ...
 }:
 let
   cfg = config.sops;
   secretsForUsers = lib.filterAttrs (_: v: v.neededForUsers) cfg.secrets;
-  templatesForUsers = { }; # We do not currently support `neededForUsers` for templates.
-  manifestFor = pkgs.callPackage ../manifest-for.nix {
-    inherit cfg;
-    inherit (pkgs) writeTextFile;
-  };
-  withEnvironment = import ../with-environment.nix {
-    # See also the default NixOS module.
-    cfg = lib.recursiveUpdate cfg {
-      environment.HOME = "/var/empty";
-      environment.PATH = lib.makeBinPath cfg.age.plugins;
-    };
-    inherit lib;
-  };
-  manifestForUsers = manifestFor "-for-users" secretsForUsers templatesForUsers {
-    secretsMountPoint = "/run/secrets-for-users.d";
-    symlinkPath = "/run/secrets-for-users";
-  };
+  withEnvironment = import ../with-environment.nix { inherit cfg lib; };
+  manifestForUsers = config.system.build.sops-nix-users-manifest;
   sysusersEnabled = options.systemd ? sysusers && config.systemd.sysusers.enable;
   useSystemdActivation =
     sysusersEnabled || (options.services ? userborn && config.services.userborn.enable);
@@ -46,7 +30,7 @@ in
           ExecStart = [ "${cfg.package}/bin/sops-install-secrets -ignore-passwd ${manifestForUsers}" ];
           RemainAfterExit = true;
         };
-        unitConfig.RequiresMountsFor = lib.concatLists [
+        unitConfig.WantsMountsFor = lib.concatLists [
           (lib.lists.optional (cfg.gnupg.home != null) cfg.gnupg.home)
           cfg.gnupg.sshKeyPaths
           (lib.lists.optional (cfg.age.keyFile != null) cfg.age.keyFile)
@@ -69,13 +53,6 @@ in
 
   assertions = [
     {
-      assertion =
-        (lib.filterAttrs (
-          _: v: (v.uid != 0 && v.owner != "root") || (v.gid != 0 && v.group != "root")
-        ) secretsForUsers) == { };
-      message = "neededForUsers cannot be used for secrets that are not root-owned";
-    }
-    {
       assertion = secretsForUsers != { } && sysusersEnabled -> config.users.mutableUsers;
       message = ''
         systemd.sysusers.enable in combination with sops.secrets.<name>.neededForUsers can only work with config.users.mutableUsers enabled.
@@ -83,6 +60,4 @@ in
       '';
     }
   ];
-
-  system.build.sops-nix-users-manifest = manifestForUsers;
 }

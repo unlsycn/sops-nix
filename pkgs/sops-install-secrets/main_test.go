@@ -371,6 +371,76 @@ func TestAgeWithSSH(t *testing.T) {
 	testInstallSecret(t, testdir, &m)
 }
 
+func TestAgeWithSSHKeyFile(t *testing.T) {
+	assets := testAssetPath()
+
+	testdir := newTestDir(t)
+	defer testdir.Remove()
+
+	target := path.Join(testdir.path, "existing-target")
+	file, err := os.Create(target)
+	ok(t, err)
+	_ = file.Close()
+
+	nobody := "nobody"
+	nogroup := "nogroup"
+	s := secret{
+		Name:         "test",
+		Key:          "test_key",
+		Owner:        &nobody,
+		Group:        &nogroup,
+		SopsFile:     path.Join(assets, "secrets-native-ssh.yaml"),
+		Path:         target,
+		Mode:         "0400",
+		RestartUnits: []string{"affected-service"},
+		ReloadUnits:  []string{"affected-reload-service"},
+	}
+
+	m := manifest{
+		Secrets:           []secret{s},
+		SecretsMountPoint: testdir.secretsPath,
+		SymlinkPath:       testdir.symlinkPath,
+		AgeSSHKeyFile:     path.Join(assets, "ssh-ed25519-key"),
+	}
+
+	testInstallSecret(t, testdir, &m)
+}
+
+func TestAgeWithSSHKeyCmd(t *testing.T) {
+	assets := testAssetPath()
+
+	testdir := newTestDir(t)
+	defer testdir.Remove()
+
+	target := path.Join(testdir.path, "existing-target")
+	file, err := os.Create(target)
+	ok(t, err)
+	_ = file.Close()
+
+	nobody := "nobody"
+	nogroup := "nogroup"
+	s := secret{
+		Name:         "test",
+		Key:          "test_key",
+		Owner:        &nobody,
+		Group:        &nogroup,
+		SopsFile:     path.Join(assets, "secrets-native-ssh.yaml"),
+		Path:         target,
+		Mode:         "0400",
+		RestartUnits: []string{"affected-service"},
+		ReloadUnits:  []string{"affected-reload-service"},
+	}
+
+	m := manifest{
+		Secrets:           []secret{s},
+		SecretsMountPoint: testdir.secretsPath,
+		SymlinkPath:       testdir.symlinkPath,
+		AgeSSHKeyCmd:      fmt.Sprintf("cat %s", path.Join(assets, "ssh-ed25519-key")),
+	}
+
+	testInstallSecret(t, testdir, &m)
+}
+
 func TestAll(t *testing.T) {
 	// we can't test in parallel because we rely on GNUPGHOME environment variable
 	testGPG(t)
@@ -454,5 +524,50 @@ func TestIsValidFormat(t *testing.T) {
 	for _, format := range []string{string(Yaml), string(JSON), string(Binary), string(Dotenv)} {
 		generateCase(format, true)
 		generateCase(strings.ToUpper(format), false)
+	}
+}
+
+func TestRecurseSecretKeyNested(t *testing.T) {
+	var fromJSON map[string]interface{}
+	if err := json.Unmarshal([]byte(`{"outer": {"inner": "json"}}`), &fromJSON); err != nil {
+		t.Fatal(err)
+	}
+	fromYAML := map[string]interface{}{
+		"outer": map[interface{}]interface{}{"inner": "yaml"},
+	}
+
+	for want, keys := range map[string]map[string]interface{}{"json": fromJSON, "yaml": fromYAML} {
+		got, err := recurseSecretKey(keys, "outer/inner")
+		ok(t, err)
+		equals(t, want, got)
+	}
+
+	_, err := recurseSecretKey(map[string]interface{}{"outer": "flat"}, "outer/inner")
+	if err == nil || !strings.Contains(err.Error(), "does not refer to a dictionary") {
+		t.Fatalf("expected a dictionary error, got %v", err)
+	}
+}
+
+func TestRecurseSecretKeyErrorNamesTopLevelKey(t *testing.T) {
+	keys := map[string]interface{}{
+		"userPassword": 1234,
+	}
+	_, err := recurseSecretKey(keys, "userPassword")
+	if err == nil {
+		t.Fatal("expected an error for a non-string top-level value, got nil")
+	}
+	if !strings.Contains(err.Error(), "userPassword") {
+		t.Errorf("error message %q does not name the offending key 'userPassword'", err.Error())
+	}
+
+	nested := map[string]interface{}{
+		"a": map[interface{}]interface{}{"b": 1234},
+	}
+	_, err = recurseSecretKey(nested, "a/b")
+	if err == nil {
+		t.Fatal("expected an error for a non-string nested value, got nil")
+	}
+	if !strings.Contains(err.Error(), "'a/b'") {
+		t.Errorf("error message %q does not name the full key 'a/b'", err.Error())
 	}
 }

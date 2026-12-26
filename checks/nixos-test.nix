@@ -59,6 +59,13 @@ let
           # the race is timing dependent, so also assert on the ordering itself
           machine.succeed("systemctl show -p After sysinit.target | grep -q sops-install-secrets.service")
 
+          if machine.succeed("systemctl show -p LoadState --value sops-install-secrets.service").strip() == "loaded":
+              before = machine.succeed("systemctl show -p Before --value sops-install-secrets.service").split()
+              conflicts = machine.succeed("systemctl show -p Conflicts --value sops-install-secrets.service").split()
+              assert "sysinit.target" in before, f"sops-install-secrets.service is not ordered before sysinit.target: {before}"
+              assert "shutdown.target" in before, f"sops-install-secrets.service is not ordered before shutdown.target: {before}"
+              assert "shutdown.target" in conflicts, f"sops-install-secrets.service does not conflict with shutdown.target: {conflicts}"
+
           # BUG in nixos's overlayfs... systemd crashes on switch-to-configuration test
         ''
         + lib.optionalString (!nodes.machine.system.etc.overlay.enable) ''
@@ -236,6 +243,49 @@ in
         };
       };
     };
+
+    testScript = ''
+      start_all()
+      machine.succeed("cat /run/secrets/test_key | grep -q test_value")
+    '';
+  };
+
+  age-ssh-key-file = testers.runNixOSTest {
+    name = "sops-age-ssh-key-file";
+    nodes.machine = {
+      imports = [ ../modules/sops ];
+      sops = {
+        defaultSopsFile = testAssets + "/secrets-native-ssh.yaml";
+        secrets.test_key = { };
+        age.sshKeyFile = "/etc/ssh-test-key";
+      };
+
+      # place file at a known location, and outside of the store to
+      # satisfy sops.age.sshKeyFile's pathNotInStore type.
+      environment.etc."ssh-test-key" = {
+        source = testAssets + "/ssh-ed25519-key";
+        mode = "0600";
+      };
+    };
+
+    testScript = ''
+      start_all()
+      machine.succeed("cat /run/secrets/test_key | grep -q test_value")
+    '';
+  };
+
+  age-ssh-key-cmd = testers.runNixOSTest {
+    name = "sops-age-ssh-key-cmd";
+    nodes.machine =
+      { pkgs, ... }:
+      {
+        imports = [ ../modules/sops ];
+        sops = {
+          defaultSopsFile = testAssets + "/secrets-native-ssh.yaml";
+          secrets.test_key = { };
+          age.sshKeyCmd = "${pkgs.coreutils}/bin/cat ${testAssets + "/ssh-ed25519-key"}";
+        };
+      };
 
     testScript = ''
       start_all()
@@ -623,4 +673,65 @@ in
       '';
     }
   );
+
+  # https://github.com/Mic92/sops-nix/issues/962
+  user-passwords-userborn-key-mount = testers.runNixOSTest {
+    name = "sops-user-passwords-userborn-key-mount";
+    nodes.machine =
+      { config, pkgs, ... }:
+      let
+        keyDir = pkgs.runCommand "sops-key-dir" { } ''
+          install -D -m 444 ${testAssets + "/age-keys.txt"} $out/key.txt
+        '';
+      in
+      {
+        imports = [ ../modules/sops ];
+
+        boot.initrd.systemd.enable = true;
+        services.userborn.enable = true;
+        users.mutableUsers = false;
+
+        # The key lives on a mount that the initrd makes and that is
+        # unmounted at shutdown.
+        virtualisation.fileSystems."/var/lib/sops-nix" = {
+          device = "${keyDir}";
+          fsType = "none";
+          options = [ "bind" ];
+          neededForBoot = true;
+        };
+
+        sops = {
+          age.keyFile = "/var/lib/sops-nix/key.txt";
+          defaultSopsFile = testAssets + "/secrets.yaml";
+          secrets.test_key.neededForUsers = true;
+        };
+
+        users.users.example-user = {
+          isNormalUser = true;
+          hashedPasswordFile = config.sops.secrets.test_key.path;
+        };
+      };
+
+    testScript =
+      # python
+      ''
+        def password_set():
+            machine.wait_for_unit("multi-user.target")
+            machine.succeed("getent shadow example-user | grep -q :test_value:")
+
+        start_all()
+        password_set()
+        after = machine.succeed("systemctl show -p After --value sops-install-secrets-for-users.service")
+        assert "var-lib-sops" in after, f"not ordered after the key mount: {after}"
+
+        machine.shutdown()
+        machine.start()
+        password_set()
+
+        journal = machine.succeed("journalctl -b -1 --no-pager -o cat _PID=1")
+        assert "Reached target System Shutdown" in journal, "no clean shutdown in the previous boot"
+        cycles = [line for line in journal.splitlines() if "ordering cycle" in line]
+        assert not cycles, "\n".join(cycles)
+      '';
+  };
 }
