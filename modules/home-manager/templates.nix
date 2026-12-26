@@ -1,9 +1,9 @@
 {
-  config,
+  cfg,
+  name,
+  configHome,
   pkgs,
   lib,
-  options,
-  ...
 }:
 let
   inherit (lib)
@@ -12,11 +12,19 @@ let
     mapAttrs
     types
     ;
-
-  hmConfig = config;
+  symlinkPath = if name == null then "${configHome}/sops-nix/secrets" else cfg.defaultSymlinkPath;
+  placeholderId =
+    key:
+    if name == null then
+      key
+    else
+      builtins.toJSON [
+        name
+        key
+      ];
 in
 {
-  options.sops = {
+  options = {
     templates = mkOption {
       description = "Templates for secret files";
       type = types.attrsOf (
@@ -35,7 +43,7 @@ in
                 description = "Path where the rendered file will be placed";
                 type = types.singleLineStr;
                 # Keep this in sync with `RenderedSubdir` in `pkgs/sops-install-secrets/main.go`
-                default = "${hmConfig.xdg.configHome}/sops-nix/secrets/rendered/${config.name}";
+                default = "${symlinkPath}/rendered/${config.name}";
               };
               content = mkOption {
                 type = types.lines;
@@ -54,7 +62,7 @@ in
               file = mkOption {
                 type = types.path;
                 default = pkgs.writeText config.name config.content;
-                defaultText = lib.literalExpression ''pkgs.writeText config.name config.content'';
+                defaultText = lib.literalExpression "pkgs.writeText config.name config.content";
                 example = "./configuration-template.conf";
                 description = ''
                   File used as the template. When this value is specified, `sops.templates.<name>.content` is ignored.
@@ -80,11 +88,9 @@ in
     };
   };
 
-  config = lib.optionalAttrs (options ? sops.secrets) (
-    lib.mkIf (hmConfig.sops.templates != { }) {
-      sops.placeholder = mapAttrs (
-        name: _: mkDefault "<SOPS:${builtins.hashString "sha256" name}:PLACEHOLDER>"
-      ) hmConfig.sops.secrets;
-    }
-  );
+  config = lib.mkIf (cfg.templates != { }) {
+    placeholder = mapAttrs (
+      key: _: mkDefault "<SOPS:${builtins.hashString "sha256" (placeholderId key)}:PLACEHOLDER>"
+    ) cfg.secrets;
+  };
 }

@@ -4,469 +4,150 @@
   pkgs,
   ...
 }:
-
 let
-  cfg = config.sops;
-  sops-install-secrets = cfg.package;
-  secretType = lib.types.submodule (
-    { name, ... }:
-    {
-      options = {
-        name = lib.mkOption {
-          type = lib.types.str;
-          default = name;
-          description = ''
-            Name of the file used in /run/user/*/secrets
-          '';
-        };
-
-        key = lib.mkOption {
-          type = lib.types.str;
-          default = if cfg.defaultSopsKey != null then cfg.defaultSopsKey else name;
-          description = ''
-            Key used to lookup in the sops file.
-            To access nested data structures, use / as a separator.
-            This option is ignored if format is binary.
-            "" means whole file.
-          '';
-        };
-
-        path = lib.mkOption {
-          type = lib.types.str;
-          default = "${cfg.defaultSymlinkPath}/${name}";
-          description = ''
-            Path where secrets are symlinked to.
-            If the default is kept no other symlink is created.
-            `%r` is replaced by $XDG_RUNTIME_DIR on linux or `getconf
-            DARWIN_USER_TEMP_DIR` on darwin.
-          '';
-        };
-
-        format = lib.mkOption {
-          type = lib.types.enum [
-            "yaml"
-            "json"
-            "binary"
-            "ini"
-            "dotenv"
-          ];
-          default = cfg.defaultSopsFormat;
-          description = ''
-            File format used to decrypt the sops secret.
-            Binary files are written to the target file as is.
-          '';
-        };
-
-        mode = lib.mkOption {
-          type = lib.types.str;
-          default = "0400";
-          description = ''
-            Permissions mode of the in octal.
-          '';
-        };
-
-        sopsFile = lib.mkOption {
-          type = lib.types.path;
-          default = cfg.defaultSopsFile;
-          defaultText = lib.literalExpression "\${config.sops.defaultSopsFile}";
-          description = ''
-            Sops file the secret is loaded from.
-          '';
-        };
-      };
+  inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+  defaults = config.sops;
+  instance =
+    name: cfg:
+    import ./instance.nix {
+      inherit
+        name
+        cfg
+        defaults
+        lib
+        pkgs
+        ;
+      inherit (config.xdg) configHome;
+    };
+  base = instance null defaults;
+  named = defaults.instances;
+  active = lib.filterAttrs (_: cfg: cfg.secrets != { }) (named // { default = defaults; });
+  activations = lib.mapAttrs (
+    name: cfg:
+    import ./activation.nix {
+      inherit
+        cfg
+        config
+        lib
+        pkgs
+        ;
+      suffix = lib.optionalString (name != "default") "-${name}";
     }
-  );
-
-  pathNotInStore = lib.mkOptionType {
-    name = "pathNotInStore";
-    description = "path not in the Nix store";
-    descriptionClass = "noun";
-    check = x: !lib.path.hasStorePathPrefix (/. + x);
-    merge = lib.mergeEqualOption;
-  };
-
-  manifestFor =
-    suffix: secrets: templates:
-    pkgs.writeTextFile {
-      name = "manifest${suffix}.json";
-      text = builtins.toJSON {
-        secrets = builtins.attrValues secrets;
-        templates = builtins.attrValues templates;
-        secretsMountPoint = cfg.defaultSecretsMountPoint;
-        symlinkPath = cfg.defaultSymlinkPath;
-        keepGenerations = cfg.keepGenerations;
-        inherit (cfg) decryptionOrder;
-        gnupgHome = cfg.gnupg.home;
-        sshKeyPaths = cfg.gnupg.sshKeyPaths;
-        ageKeyFile = cfg.age.keyFile;
-        ageSshKeyFile = cfg.age.sshKeyFile;
-        ageSshKeyCmd = cfg.age.sshKeyCmd;
-        ageSshKeyPaths = cfg.age.sshKeyPaths;
-        placeholderBySecretName = cfg.placeholder;
-        userMode = true;
-        logging = {
-          keyImport = builtins.elem "keyImport" cfg.log;
-          secretChanges = builtins.elem "secretChanges" cfg.log;
-        };
-      };
-      checkPhase = ''
-        ${sops-install-secrets}/bin/sops-install-secrets -check-mode=${
-          if cfg.validateSopsFiles then "sopsfile" else "manifest"
-        } "$out"
-      '';
-    };
-
-  manifest = manifestFor "" cfg.secrets cfg.templates;
-
-  escapedAgeKeyFile = lib.escapeShellArg cfg.age.keyFile;
-
-  script = toString (
-    pkgs.writeShellScript "sops-nix-user" (
-      lib.optionalString cfg.age.generateKey ''
-        if [[ ! -f ${escapedAgeKeyFile} ]]; then
-          echo generating machine-specific age key...
-          ${pkgs.coreutils}/bin/mkdir -p $(${pkgs.coreutils}/bin/dirname ${escapedAgeKeyFile})
-          # age-keygen sets 0600 by default, no need to chmod.
-          ${pkgs.age}/bin/age-keygen -o ${escapedAgeKeyFile}
-        fi
-      ''
-      + ''
-        ${sops-install-secrets}/bin/sops-install-secrets -ignore-passwd ${manifest}
-      ''
-    )
-  );
-in
-{
-  imports = [
-    ../decryption-order.nix
-    ./templates.nix
+  ) active;
+  services = lib.concatMap (a: builtins.attrNames a.services) (builtins.attrValues activations);
+  roots = cfg: [
+    cfg.defaultSecretsMountPoint
+    cfg.defaultSymlinkPath
   ];
-
-  options.sops = {
-    secrets = lib.mkOption {
-      type = lib.types.attrsOf secretType;
-      default = { };
-      description = ''
-        Secrets to decrypt.
-      '';
-    };
-
-    defaultSopsFile = lib.mkOption {
-      type = lib.types.path;
-      description = ''
-        Default sops file used for all secrets.
-      '';
-    };
-
-    defaultSopsFormat = lib.mkOption {
-      type = lib.types.str;
-      default = "yaml";
-      description = ''
-        Default sops format used for all secrets.
-      '';
-    };
-
-    defaultSopsKey = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = ''
-        Default key used to lookup in all secrets.
-        This option is ignored if format is binary.
-        "" means whole file.
-      '';
-    };
-
-    validateSopsFiles = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = ''
-        Check all sops files at evaluation time.
-        This requires sops files to be added to the nix store.
-      '';
-    };
-
-    defaultSymlinkPath = lib.mkOption {
-      type = lib.types.str;
-      default = "${config.xdg.configHome}/sops-nix/secrets";
-      description = ''
-        Default place where the latest generation of decrypt secrets
-        can be found.
-      '';
-    };
-
-    defaultSecretsMountPoint = lib.mkOption {
-      type = lib.types.str;
-      default = "%r/secrets.d";
-      description = ''
-        Default place where generations of decrypted secrets are stored.
-      '';
-    };
-
-    keepGenerations = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 1;
-      description = ''
-        Number of secrets generations to keep. Setting this to 0 disables pruning.
-      '';
-    };
-
-    log = lib.mkOption {
-      type = lib.types.listOf (
-        lib.types.enum [
-          "keyImport"
-          "secretChanges"
-        ]
-      );
-      default = [
-        "keyImport"
-        "secretChanges"
+  outputs =
+    cfg: map (v: v.path) (builtins.attrValues cfg.secrets ++ builtins.attrValues cfg.templates);
+  overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
+  checkInstance =
+    name: cfg:
+    let
+      prefix = if name == "default" then "sops" else "sops.instances.${name}";
+      gpg = lib.count lib.id [
+        (cfg.gnupg.home != null)
+        (cfg.gnupg.sshKeyPaths != [ ])
+        cfg.gnupg.qubes-split-gpg.enable
       ];
-      description = "What to log";
-    };
-
-    environment = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.either lib.types.str lib.types.path);
-      default = { };
-      description = ''
-        Environment variables to set before calling sops-install-secrets.
-
-        To properly quote strings with quotes use lib.escapeShellArg.
-      '';
-    };
-
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = (pkgs.callPackage ../.. { }).sops-install-secrets;
-      defaultText = lib.literalExpression "(pkgs.callPackage ../.. {}).sops-install-secrets";
-      description = ''
-        sops-install-secrets package to use.
-      '';
-    };
-
-    age = {
-      keyFile = lib.mkOption {
-        type = lib.types.nullOr pathNotInStore;
-        default = null;
-        example = "/home/someuser/.age-key.txt";
-        description = ''
-          Path to age key file used for sops decryption.
-        '';
-      };
-
-      plugins = lib.mkOption {
-        type = lib.types.listOf lib.types.package;
-        default = [ ];
-        description = ''
-          List of plugins to use for sops decryption.
-        '';
-      };
-
-      generateKey = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether or not to generate the age key. If this
-          option is set to false, the key must already be
-          present at the specified location.
-        '';
-      };
-
-      sshKeyFile = lib.mkOption {
-        type = lib.types.nullOr pathNotInStore;
-        default = null;
-        example = "/home/someuser/.ssh/id_ed25519";
-        description = ''
-          Path to ssh key file that will be used by age for sops decryption.
-          
-          Unlike {option}`config.sops.age.sshKeyPaths`, this option makes use of
-          the native ssh key support in age and requires no conversion.
-        '';
-      };
-
-      sshKeyCmd = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = ''
-          Command that outputs a (non-password protected) ssh private key that will be used by age for sops decryption.
-
-          Uses native ssh key support in age and requires no conversion.
-        '';
-      };
-
-      sshKeyPaths = lib.mkOption {
-        type = lib.types.listOf lib.types.path;
-        default = [ ];
-        description = ''
-          Paths to ssh keys added as age keys during sops description.
-          
-          These ssh keys will be converted into age keys automatically using
-          ssh-to-age before they are fed to age.
-        '';
-      };
-    };
-
-    gnupg = {
-      package = lib.mkOption {
-        type = lib.types.package;
-        default = pkgs.gnupg;
-        defaultText = lib.literalExpression "pkgs.gnupg";
-        description = ''
-          The gnupg package to use for sops operations.
-        '';
-      };
-
-      home = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        example = "/home/someuser/.gnupg";
-        description = ''
-          Path to gnupg database directory containing the key for decrypting the sops file.
-        '';
-      };
-
-      qubes-split-gpg = {
-        enable = lib.mkEnableOption "Enable support for Qubes Split GPG feature: https://www.qubes-os.org/doc/split-gpg";
-
-        domain = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "vault-gpg";
-          description = ''
-            It tells Qubes OS which secure Qube holds your GPG keys for isolated cryptographic operations.
-          '';
-        };
-      };
-
-      sshKeyPaths = lib.mkOption {
-        type = lib.types.listOf lib.types.path;
-        default = [ ];
-        description = ''
-          Path to ssh keys added as GPG keys during sops description.
-          This option must be explicitly unset if <literal>config.sops.gnupg.sshKeyPaths</literal> is set.
-        '';
-      };
-    };
-  };
-
-  config = lib.mkIf (cfg.secrets != { }) {
-    assertions = [
+      otherRoots = lib.concatMap roots (builtins.attrValues (builtins.removeAttrs active [ name ]));
+    in
+    [
       {
         assertion =
-          cfg.gnupg.home != null
-          || cfg.gnupg.sshKeyPaths != [ ]
-          || cfg.gnupg.qubes-split-gpg.enable == true
+          gpg > 0
           || cfg.age.keyFile != null
           || cfg.age.sshKeyFile != null
           || cfg.age.sshKeyCmd != null
           || cfg.age.sshKeyPaths != [ ];
-        message = "No key source configured for sops. Either set services.openssh.enable or services.openssh.generateHostKeys or set sops.age.keyFile or sops.gnupg.home or sops.gnupg.qubes-split-gpg.enable";
+        message = "No key source configured for ${prefix}. Configure age or GnuPG for this instance.";
+      }
+      {
+        assertion = gpg <= 1;
+        message = "Configure at most one GnuPG key source for ${prefix}.";
       }
       {
         assertion =
-          !(cfg.gnupg.home != null && cfg.gnupg.sshKeyPaths != [ ])
-          && !(cfg.gnupg.home != null && cfg.gnupg.qubes-split-gpg.enable == true)
-          && !(cfg.gnupg.sshKeyPaths != [ ] && cfg.gnupg.qubes-split-gpg.enable == true);
-        message = "Exactly one of sops.gnupg.home, sops.gnupg.qubes-split-gpg.enable and sops.gnupg.sshKeyPaths must be set";
+          !cfg.gnupg.qubes-split-gpg.enable
+          || (cfg.gnupg.qubes-split-gpg.domain != null && cfg.gnupg.qubes-split-gpg.domain != "");
+        message = "${prefix}.gnupg.qubes-split-gpg.domain is required for Qubes Split GPG.";
+      }
+      {
+        assertion = cfg.age.generateKey -> cfg.age.keyFile != null;
+        message = "${prefix}.age.generateKey requires ${prefix}.age.keyFile.";
       }
       {
         assertion =
-          cfg.gnupg.qubes-split-gpg.enable == false
-          || (
-            cfg.gnupg.qubes-split-gpg.enable == true
-            && cfg.gnupg.qubes-split-gpg.domain != null
-            && cfg.gnupg.qubes-split-gpg.domain != ""
-          );
-        message = "sops.gnupg.qubes-split-gpg.domain is required when sops.gnupg.qubes-split-gpg.enable is set to true";
+          !(overlaps cfg.defaultSecretsMountPoint cfg.defaultSymlinkPath)
+          && !lib.any (dir: lib.any (overlaps dir) (roots cfg ++ outputs cfg)) otherRoots;
+        message = "${prefix} must use separate generation and symlink directories and stay outside other instances' directories.";
       }
     ];
-
-    home.sessionVariables = lib.mkIf cfg.gnupg.qubes-split-gpg.enable {
-      # TODO: Add this package to nixpkgs and use it from the store
-      # https://github.com/QubesOS/qubes-app-linux-split-gpg
-      SOPS_GPG_EXEC = "qubes-gpg-client-wrapper";
+in
+{
+  options.sops = base.options // {
+    instances = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ name, config, ... }: instance name config));
+      default = { };
+      description = "Independent sets of secrets and templates with their own key sources and systemd services.";
     };
+  };
 
-    sops.environment = {
-      SOPS_GPG_EXEC = lib.mkMerge [
-        (lib.mkIf (cfg.gnupg.home != null || cfg.gnupg.sshKeyPaths != [ ]) (
-          lib.mkDefault "${cfg.gnupg.package}/bin/gpg"
-        ))
-        (lib.mkIf cfg.gnupg.qubes-split-gpg.enable (
-          lib.mkDefault config.home.sessionVariables.SOPS_GPG_EXEC
-        ))
+  config = lib.mkMerge [
+    {
+      sops = base.config;
+      assertions = lib.concatLists (lib.mapAttrsToList checkInstance active) ++ [
+        {
+          assertion = isLinux || (named == { } && defaults.activation.mode == "sync");
+          message = "Named SOPS instances and async or manual activation require Linux Home Manager.";
+        }
+        {
+          assertion = lib.all (n: n != "default" && builtins.match "[a-zA-Z0-9][a-zA-Z0-9_.-]*" n != null) (
+            builtins.attrNames named
+          );
+          message = "SOPS instance names must start with a letter or digit and contain only letters, digits, dots, underscores and hyphens. The name 'default' is reserved.";
+        }
+        {
+          assertion = lib.allUnique services;
+          message = "SOPS instance names collide with generated systemd service names.";
+        }
+        {
+          assertion = lib.allUnique (lib.concatMap outputs (builtins.attrValues active));
+          message = "SOPS secrets and templates must have distinct output paths.";
+        }
       ];
 
-      PATH =
+      home.sessionVariables =
+        lib.mkIf (defaults.secrets != { } && defaults.gnupg.qubes-split-gpg.enable)
+          {
+            SOPS_GPG_EXEC = "qubes-gpg-client-wrapper";
+          };
+    }
+    (lib.mkIf isLinux {
+      systemd.user.services = lib.mergeAttrsList (lib.mapAttrsToList (_: a: a.services) activations);
+      home.activation = lib.mergeAttrsList (lib.mapAttrsToList (_: a: a.activation) activations);
+    })
+    (lib.mkIf (isDarwin && defaults.secrets != { }) {
+      launchd.agents.sops-nix = {
+        enable = true;
+        config = {
+          Program = activations.default.script;
+          EnvironmentVariables = defaults.environment;
+          KeepAlive = false;
+          RunAtLoad = true;
+          StandardOutPath = "${config.home.homeDirectory}/Library/Logs/SopsNix/stdout";
+          StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/SopsNix/stderr";
+        };
+      };
+      home.activation.sops-nix =
         let
-          pluginPaths = lib.makeBinPath cfg.age.plugins;
-          systemPaths = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "/usr/bin:/bin:/usr/sbin:/sbin";
+          domain-target = "gui/$(id -u ${config.home.username})";
         in
-        lib.concatStringsSep ":" (lib.filter (p: p != "") [ pluginPaths systemPaths ]);
-
-      QUBES_GPG_DOMAIN = lib.mkIf cfg.gnupg.qubes-split-gpg.enable (
-        lib.mkDefault cfg.gnupg.qubes-split-gpg.domain
-      );
-    };
-
-    systemd.user.services.sops-nix = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-      Unit = {
-        Description = "sops-nix activation";
-      };
-      Service = {
-        Type = "oneshot";
-        Environment = builtins.concatStringsSep " " (
-          lib.mapAttrsToList (name: value: "'${name}=${value}'") cfg.environment
-        );
-        ExecStart = script;
-      };
-      Install.WantedBy =
-        if cfg.gnupg.home != null then [ "graphical-session-pre.target" ] else [ "default.target" ];
-    };
-
-    # Darwin: load secrets once on login
-    launchd.agents.sops-nix = {
-      enable = true;
-      config = {
-        Program = script;
-        EnvironmentVariables = cfg.environment;
-        KeepAlive = false;
-        RunAtLoad = true;
-        StandardOutPath = "${config.home.homeDirectory}/Library/Logs/SopsNix/stdout";
-        StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/SopsNix/stderr";
-      };
-    };
-
-    # [re]load secrets on home-manager activation
-    home.activation =
-      let
-        darwin =
-          let
-            domain-target = "gui/$(id -u ${config.home.username})";
-          in
-          ''
-            /bin/launchctl bootout ${domain-target}/org.nix-community.home.sops-nix && true
-            /bin/launchctl bootstrap ${domain-target} ${config.home.homeDirectory}/Library/LaunchAgents/org.nix-community.home.sops-nix.plist
-          '';
-
-        linux =
-          let
-            systemctl = config.systemd.user.systemctlPath;
-          in
-          ''
-            systemdStatus=$(${systemctl} --user is-system-running 2>&1 || true)
-
-            if [[ $systemdStatus == 'running' || $systemdStatus == 'degraded' ]]; then
-              ${systemctl} restart --user sops-nix
-            else
-              echo "User systemd daemon not running. Probably executed on boot where no manual start/reload is needed."
-            fi
-
-            unset systemdStatus
-          '';
-
-      in
-      {
-        sops-nix = if pkgs.stdenv.hostPlatform.isLinux then linux else darwin;
-      };
-  };
+        ''
+          /bin/launchctl bootout ${domain-target}/org.nix-community.home.sops-nix && true
+          /bin/launchctl bootstrap ${domain-target} ${config.home.homeDirectory}/Library/LaunchAgents/org.nix-community.home.sops-nix.plist
+        '';
+    })
+  ];
 }

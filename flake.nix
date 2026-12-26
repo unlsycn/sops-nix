@@ -113,6 +113,10 @@
               self.darwinConfigurations."sops-${pkgs.stdenv.hostPlatform.darwinArch}".config.system.build.toplevel;
           }
           // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            home-manager-instances = import ./checks/home-manager-instances.nix {
+              inherit pkgs;
+              inherit (privateInputs) home-manager;
+            };
             finix = import ./checks/finix.nix {
               inherit pkgs;
               finix = privateInputs.finix;

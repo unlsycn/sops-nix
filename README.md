@@ -881,6 +881,62 @@ The secrets are decrypted in a systemd user service called `sops-nix`, so other 
 }
 ```
 
+### Independent Home Manager instances on Linux
+
+Use `sops.instances.<name>` to deploy secrets independently. Each instance has
+its own manifest, systemd user service, runtime directory and generation link.
+For example, the default service can load a token using age while another
+service waits for a personal GPG key.
+
+```nix
+{ config, ... }:
+{
+  sops = {
+    age.keyFile = "${config.home.homeDirectory}/.config/age/key";
+    decryptionOrder = [ "age" "pgp" ];
+    secrets.token.sopsFile = ./machine.yaml;
+
+    instances.personal = {
+      gnupg.home = config.programs.gpg.homedir;
+      activation = {
+        mode = "async";
+        target = "graphical-session.target";
+      };
+      secrets.token.sopsFile = ./personal.yaml;
+      templates."client.conf".content = ''
+        token=${config.sops.instances.personal.placeholder.token}
+      '';
+    };
+  };
+}
+```
+
+Keep placeholders and templates in the same instance. Use
+`config.sops.instances.personal.secrets.token.path` to access the deployed file.
+The default instance keeps its existing paths. Named instances use
+`%r/sops-nix-<name>.d` and `$XDG_CONFIG_HOME/sops-nix/instances/<name>` by default.
+Give each instance distinct directories and output paths. The name `default`
+is reserved. Instances without secrets create no services.
+
+Instances inherit `package`, `validateSopsFiles`, `keepGenerations`, `log`,
+`defaultSopsFormat` and `decryptionOrder` unless overridden. Configure key
+sources, environment variables and input files separately for each instance.
+All services run as the same user and share access to that user's files.
+
+Set `activation.mode` on the default instance or on any named instance.
+
+| Mode | Behavior |
+| --- | --- |
+| `sync` (default) | Start at the configured target and wait for decryption during activation when the user manager is running. |
+| `async` | Queue decryption at the configured target and when the manifest changes during a Home Manager switch with `sd-switch`. Activation can finish while a prompt is open. |
+| `manual` | Install the service for explicit starts only. |
+
+With `async`, a failed attempt leaves the previous generation available.
+To retry and inspect the result for the example above, run
+`systemctl --user restart sops-nix-personal.service` and
+`journalctl --user -u sops-nix-personal.service`. The separate
+`sops-nix-personal-request.service` records only that the job was queued.
+
 ### Qubes Split GPG support
 
 If you are using Qubes with the [Split GPG](https://www.qubes-os.org/doc/split-gpg),
