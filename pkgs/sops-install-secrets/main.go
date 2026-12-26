@@ -21,7 +21,12 @@ import (
 	"github.com/Mic92/sops-nix/pkgs/sops-install-secrets/sshkeys"
 	agessh "github.com/Mic92/ssh-to-age"
 
+	"github.com/getsops/sops/v3/aes"
+	"github.com/getsops/sops/v3/cmd/sops/common"
+	"github.com/getsops/sops/v3/cmd/sops/formats"
+	"github.com/getsops/sops/v3/config"
 	"github.com/getsops/sops/v3/decrypt"
+	"github.com/getsops/sops/v3/keyservice"
 	"github.com/joho/godotenv"
 	"github.com/mozilla-services/yaml"
 	"gopkg.in/ini.v1"
@@ -77,6 +82,7 @@ type manifest struct {
 	SecretsMountPoint       string            `json:"secretsMountPoint"`
 	SymlinkPath             string            `json:"symlinkPath"`
 	KeepGenerations         int               `json:"keepGenerations"`
+	DecryptionOrder         []string          `json:"decryptionOrder"`
 	SSHKeyPaths             []string          `json:"sshKeyPaths"`
 	GnupgHome               string            `json:"gnupgHome"`
 	AgeKeyFile              string            `json:"ageKeyFile"`
@@ -171,6 +177,9 @@ func readManifest(path string) (*manifest, error) {
 	var m manifest
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("failed to parse manifest: %w", err)
+	}
+	if order := os.Getenv("SOPS_DECRYPTION_ORDER"); len(m.DecryptionOrder) == 0 && order != "" {
+		m.DecryptionOrder = strings.Split(order, ",")
 	}
 	return &m, nil
 }
@@ -337,10 +346,32 @@ func recurseSecretKey(keys map[string]interface{}, wantedKey string) (string, er
 	return strVal, nil
 }
 
-func decryptSecret(s *secret, sourceFiles map[string]plainData) error {
+func decryptFile(path, format string, order []string) ([]byte, error) {
+	if len(order) == 0 {
+		return decrypt.File(path, format)
+	}
+
+	store := common.StoreForFormat(formats.FormatForPathOrString(path, format), config.NewStoresConfig())
+	tree, err := common.LoadEncryptedFile(store, path)
+	if err != nil {
+		return nil, err
+	}
+	_, err = common.DecryptTree(common.DecryptTreeOpts{
+		Tree:            tree,
+		Cipher:          aes.NewCipher(),
+		KeyServices:     []keyservice.KeyServiceClient{keyservice.NewLocalClient()},
+		DecryptionOrder: order,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return store.EmitPlainFile(tree.Branches)
+}
+
+func decryptSecret(s *secret, sourceFiles map[string]plainData, order []string) error {
 	sourceFile := sourceFiles[s.SopsFile]
 	if sourceFile.data == nil || sourceFile.binary == nil {
-		plain, err := decrypt.File(s.SopsFile, string(s.Format))
+		plain, err := decryptFile(s.SopsFile, string(s.Format), order)
 		if err != nil {
 			return fmt.Errorf("failed to decrypt '%s': %w", s.SopsFile, err)
 		}
@@ -386,10 +417,10 @@ func decryptSecret(s *secret, sourceFiles map[string]plainData) error {
 	return nil
 }
 
-func decryptSecrets(secrets []secret) error {
+func decryptSecrets(secrets []secret, order []string) error {
 	sourceFiles := make(map[string]plainData)
 	for i := range secrets {
-		if err := decryptSecret(&secrets[i], sourceFiles); err != nil {
+		if err := decryptSecret(&secrets[i], sourceFiles, order); err != nil {
 			return err
 		}
 	}
@@ -718,6 +749,17 @@ func (app *appContext) validateTemplate(template *template) error {
 
 func (app *appContext) validateManifest() error {
 	m := &app.manifest
+	seen := make(map[string]bool)
+	for _, method := range m.DecryptionOrder {
+		if method == "" || strings.TrimSpace(method) != method {
+			return fmt.Errorf("invalid decryption key type %q", method)
+		}
+		if seen[method] {
+			return fmt.Errorf("duplicate decryption key type %q", method)
+		}
+		seen[method] = true
+	}
+
 	if m.GnupgHome != "" {
 		errorFmt := "gnupgHome and %s were specified in the manifest. " +
 			"Both options are mutually exclusive."
@@ -1435,7 +1477,7 @@ func installSecrets(args []string) error {
 		}
 	}
 
-	if err := decryptSecrets(manifest.Secrets); err != nil {
+	if err := decryptSecrets(manifest.Secrets, manifest.DecryptionOrder); err != nil {
 		return err
 	}
 

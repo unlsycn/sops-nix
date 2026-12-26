@@ -403,6 +403,7 @@ in
     };
   };
   imports = [
+    ../decryption-order.nix
     ./templates
     ./secrets-for-users
     (lib.mkRenamedOptionModule

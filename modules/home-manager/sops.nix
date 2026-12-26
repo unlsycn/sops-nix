@@ -95,6 +95,7 @@ let
         secretsMountPoint = cfg.defaultSecretsMountPoint;
         symlinkPath = cfg.defaultSymlinkPath;
         keepGenerations = cfg.keepGenerations;
+        inherit (cfg) decryptionOrder;
         gnupgHome = cfg.gnupg.home;
         sshKeyPaths = cfg.gnupg.sshKeyPaths;
         ageKeyFile = cfg.age.keyFile;
@@ -135,6 +136,7 @@ let
 in
 {
   imports = [
+    ../decryption-order.nix
     ./templates.nix
   ];
 

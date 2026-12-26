@@ -12,6 +12,7 @@ writeTextFile {
       secretsMountPoint = "/run/secrets.d";
       symlinkPath = "/run/secrets";
       keepGenerations = cfg.keepGenerations;
+      inherit (cfg) decryptionOrder;
       gnupgHome = cfg.gnupg.home;
       sshKeyPaths = cfg.gnupg.sshKeyPaths;
       ageKeyFile = cfg.age.keyFile;

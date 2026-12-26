@@ -880,6 +880,22 @@ The example above updated looks like this:
 }
 ```
 
+## Decryption order
+
+For files encrypted to both age and PGP recipients, try age first to avoid
+prompting for a GPG passphrase when the machine already has a matching age key.
+NixOS, Home Manager and nix-darwin accept the same option.
+
+```nix
+sops.decryptionOrder = [ "age" "pgp" ];
+```
+
+The order applies within each key group. Unlisted key types remain available
+as fallbacks, so even `[ "age" ]` can prompt for GPG if age fails.
+A non-empty list takes precedence over `SOPS_DECRYPTION_ORDER` (for example,
+`age,pgp`). With neither configured, the installer preserves the original
+library order.
+
 ## Use with GPG instead of SSH keys
 
 If you prefer having a separate GPG key, sops-nix also comes with a helper tool, `sops-init-gpg-key`:

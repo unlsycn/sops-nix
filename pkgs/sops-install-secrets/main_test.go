@@ -275,6 +275,67 @@ func TestAge(t *testing.T) {
 	testInstallSecret(t, testdir, &m)
 }
 
+func TestDecryptionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		order   []string
+		env     string
+		wantPGP bool
+	}{
+		{"original order", nil, "", true},
+		{"age first", []string{"age", "pgp"}, "", false},
+		{"pgp first", []string{"pgp", "age"}, "", true},
+		{"unlisted age still works", []string{"pgp"}, "", true},
+		{"environment", nil, "age,pgp", false},
+		{"manifest wins", []string{"age"}, "pgp,age", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gpg := filepath.Join(dir, "gpg")
+			marker := filepath.Join(dir, "called")
+			ok(t, os.WriteFile(gpg, []byte("#!/bin/sh\n: > \"$GPG_MARKER\"\nexit 1\n"), 0o700))
+			t.Setenv("GPG_MARKER", marker)
+			t.Setenv("GNUPGHOME", dir)
+			t.Setenv("SOPS_GPG_EXEC", gpg)
+			t.Setenv("SOPS_DECRYPTION_ORDER", tc.env)
+			t.Setenv("SOPS_AGE_KEY_FILE", filepath.Join(testAssetPath(), "age-keys.txt"))
+			t.Setenv("XDG_RUNTIME_DIR", dir)
+
+			link := filepath.Join(dir, "secrets")
+			m := manifest{
+				UserMode:          true,
+				SecretsMountPoint: filepath.Join(dir, "secrets.d"),
+				SymlinkPath:       link,
+				DecryptionOrder:   tc.order,
+				Secrets: []secret{{
+					Name: "example", Key: "test_key", Mode: "0400",
+					SopsFile: filepath.Join(testAssetPath(), "secrets.yaml"),
+					Path:     filepath.Join(link, "example"),
+				}},
+			}
+			ok(t, installSecrets([]string{"sops-install-secrets", "-ignore-passwd", writeManifest(t, dir, &m)}))
+			value, err := os.ReadFile(m.Secrets[0].Path)
+			ok(t, err)
+			equals(t, "test_value", string(value))
+			_, err = os.Stat(marker)
+			if !os.IsNotExist(err) {
+				ok(t, err)
+			}
+			equals(t, tc.wantPGP, err == nil)
+		})
+	}
+}
+
+func TestInvalidDecryptionOrder(t *testing.T) {
+	for _, order := range [][]string{{"pgp", "pgp"}, {"age", ""}, {" pgp"}} {
+		m := manifest{DecryptionOrder: order}
+		err := installSecrets([]string{"sops-install-secrets", "-check-mode=manifest", writeManifest(t, t.TempDir(), &m)})
+		if err == nil || !strings.Contains(err.Error(), "decryption key type") {
+			t.Errorf("expected invalid order %q to fail validation, got %v", order, err)
+		}
+	}
+}
+
 func TestAgeWithSSH(t *testing.T) {
 	assets := testAssetPath()
 
